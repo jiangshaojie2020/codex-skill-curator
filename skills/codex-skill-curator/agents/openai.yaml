@@ -1,0 +1,3 @@
+display_name: Codex Skill Curator
+short_description: Inventory, audit, update, and route local Codex skills.
+default_prompt: Audit my installed Codex skills, check update manifests, and recommend which skills to use for my current task.
