@@ -24,6 +24,7 @@ import zipfile
 from dataclasses import dataclass, asdict
 from typing import Any
 
+VERSION = "0.3.0"
 HOME = pathlib.Path.home()
 DEFAULT_CODEX_HOME = pathlib.Path(os.environ.get("CODEX_HOME", HOME / ".codex"))
 DEFAULT_SKILLS_DIR = DEFAULT_CODEX_HOME / "skills"
@@ -294,6 +295,15 @@ def load_manifests(manifest_dir: pathlib.Path) -> list[dict[str, Any]]:
             manifests.append({"_path": str(p), "_error": str(exc), "items": []})
     return manifests
 
+def managed_skill_map(manifest_dir: pathlib.Path) -> dict[str, dict[str, Any]]:
+    managed: dict[str, dict[str, Any]] = {}
+    for m in load_manifests(manifest_dir):
+        for item in m.get("items", []):
+            name = item.get("name")
+            if name:
+                managed[name] = {**item, "manifest": m.get("_path"), "group": m.get("group")}
+    return managed
+
 
 def cmd_manifests(args: argparse.Namespace) -> int:
     manifests = load_manifests(pathlib.Path(args.manifest_dir).expanduser())
@@ -348,7 +358,12 @@ def short_sha(s: str | None) -> str:
 def download_repo(repo: str, ref: str, dest: pathlib.Path) -> pathlib.Path:
     url = f"https://codeload.github.com/{repo}/zip/{ref}"
     z = dest / "repo.zip"
-    with urllib.request.urlopen(url, timeout=180) as resp:
+    headers = {"User-Agent": "codex-skill-curator"}
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=180) as resp:
         z.write_bytes(resp.read())
     with zipfile.ZipFile(z) as zipf:
         zipf.extractall(dest)
@@ -407,6 +422,40 @@ def apply_updates(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_prune_candidates(args: argparse.Namespace) -> int:
+    """Report safe prune/archive candidates without deleting anything."""
+    skills = scan_skills(pathlib.Path(args.skills_dir).expanduser())
+    managed = managed_skill_map(pathlib.Path(args.manifest_dir).expanduser())
+    issues = audit_skills(skills)
+    warn_by_skill: dict[str, list[str]] = {}
+    for i in issues:
+        if i.severity in {"error", "warn"}:
+            warn_by_skill.setdefault(i.skill, []).append(i.code)
+    rows = []
+    for s in skills:
+        reasons = []
+        unmanaged = s.folder not in managed and s.source != "system"
+        if args.include_unmanaged and unmanaged:
+            reasons.append("unmanaged")
+        if s.folder in warn_by_skill:
+            reasons += warn_by_skill[s.folder]
+        if s.name in warn_by_skill:
+            reasons += warn_by_skill[s.name]
+        if s.size_bytes > args.large_bytes:
+            reasons.append("large")
+        # Avoid recommending deletion of core/system skills. This is only an archive-review list.
+        if reasons and s.source != "system":
+            rows.append({"folder": s.folder, "name": s.name or "", "reasons": ",".join(sorted(set(reasons))), "size_mb": f"{s.size_bytes/1024/1024:.2f}", "desc": shorten(s.description or "", 80)})
+    rows.sort(key=lambda r: ("unmanaged" not in r["reasons"], r["folder"]))
+    if args.format == "json":
+        print(json.dumps(rows, indent=2, ensure_ascii=False))
+    else:
+        print(format_table(rows[: args.limit], ["folder","name","reasons","size_mb","desc"]))
+        print("\nNo deletion was performed. Review candidates manually before archiving/removing.")
+    return 0
+
+
+
 TOPIC_RULES = {
     "paper-writing": ["paper", "manuscript", "writing", "review", "journal", "投稿", "论文", "审稿", "润色"],
     "research": ["literature", "research", "hypothesis", "experiment", "citation", "文献", "科研", "实验", "假设"],
@@ -462,7 +511,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print("# Codex Skill Doctor\n")
     print(f"Skills dir: {skills_dir}")
     print(f"Skills: {len(skills)}")
+    managed = managed_skill_map(manifest_dir)
     print(f"Manifests: {len(load_manifests(manifest_dir))}")
+    print(f"Manifest-managed skills: {len(managed)}")
+    print(f"Unmanaged non-system skills: {sum(1 for s in skills if s.source != 'system' and s.folder not in managed)}")
     print(f"Audit issues: {len(issues)} (errors={sum(i.severity=='error' for i in issues)}, warns={sum(i.severity=='warn' for i in issues)})")
     print(f"Update candidates: {sum(c['status']=='update' for c in updates)}; update errors: {sum(c['status']=='error' for c in updates)}\n")
     print("## Top audit issues")
@@ -476,6 +528,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Curate local Codex skills: inventory, audit, update, recommend.")
+    p.add_argument("--version", action="version", version=f"codex-skill-curator {VERSION}")
     p.add_argument("--skills-dir", default=str(DEFAULT_SKILLS_DIR), help="Codex skills directory")
     p.add_argument("--manifest-dir", default=str(DEFAULT_MANIFEST_DIR), help="update manifest directory")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -504,6 +557,13 @@ def build_parser() -> argparse.ArgumentParser:
     app.add_argument("--dry-run", action="store_true")
     app.add_argument("--force", action="store_true")
     app.set_defaults(func=apply_updates)
+
+    prune = sub.add_parser("prune-candidates", help="report possible archive/removal candidates without deleting")
+    prune.add_argument("--format", choices=["table","json"], default="table")
+    prune.add_argument("--limit", type=int, default=80)
+    prune.add_argument("--large-bytes", type=int, default=2_000_000)
+    prune.add_argument("--include-unmanaged", action="store_true", help="include all skills not tracked by update manifests")
+    prune.set_defaults(func=cmd_prune_candidates)
 
     rec = sub.add_parser("recommend", help="recommend skills for a task prompt")
     rec.add_argument("--task", required=True)
